@@ -69,7 +69,7 @@ def qualification(snapshot, matchup, iterations=3000):
     qualified=0; by_outcome={"win":[0,0],"loss":[0,0],"bye":[0,0]}
     wins_dist=[]
     for _ in range(iterations):
-        records={i:[t["wins"]+.5*(t.get("ties") or 0),t["points_for"]] for i,t in ids.items()}
+        records={i:[t["wins"]+.5*(t.get("ties") or 0),t["points_for"],t["wins"]+t["losses"]+(t.get("ties") or 0)] for i,t in ids.items()}
         outcome="bye"
         for p in range(current,last+1):
             for h,v in future[p]:
@@ -83,9 +83,10 @@ def qualification(snapshot, matchup, iterations=3000):
                 records[h][0]+=1 if x>y else .5 if x==y else 0
                 records[v][0]+=1 if y>x else .5 if x==y else 0
                 records[h][1]+=x; records[v][1]+=y
+                records[h][2]+=1; records[v][2]+=1
                 if p==current and own in (h,v):
                     outcome="win" if (h==own and x>y) or (v==own and y>x) else "loss"
-        order=sorted(ids,key=lambda i:(records[i][0],records[i][1]),reverse=True)
+        order=sorted(ids,key=lambda i:(records[i][0]/max(1,records[i][2]),records[i][1]),reverse=True)
         ok=own in order[:qualifiers]
         qualified+=ok; by_outcome[outcome][0]+=ok; by_outcome[outcome][1]+=1
         wins_dist.append(records[own][0])
@@ -96,7 +97,7 @@ def qualification(snapshot, matchup, iterations=3000):
             "conditional_on_current_matchup":{k:{"qualify_fraction":round(a/b,4),"samples":b} for k,(a,b) in by_outcome.items() if b},
             "final_wins_p10_p50_p90":[wins_dist[int(iterations*q)] for q in (.1,.5,.9)],
             "iterations":iterations,
-            "assumptions":"Historical matchup scoring shrunk to league mean; equal matchup lengths assumed, no future roster/injury/stream changes; current matchup uses conditional simulation if present; one division, wins then points-for proxy for tiebreak; not calibrated."}
+            "assumptions":"Historical matchup scoring shrunk to league mean; equal matchup lengths assumed, no future roster/injury/stream changes; current matchup uses conditional simulation if present; one division, win percentage then points-for proxy for tiebreak; not calibrated."}
 
 def playoff_calendar(snapshot, profiles, optimize, best):
     s=snapshot.get("league_settings",{})
@@ -106,69 +107,66 @@ def playoff_calendar(snapshot, profiles, optimize, best):
     pd=snapshot.get("scoring_period_dates") or {}
     if not isinstance(count,int) or not isinstance(periods,dict) or not calendar:
         return {"status":"unavailable","reason":"Playoff period/calendar fields missing"}
-    # ESPN scoring period is a day in this league; establish consistent date anchor.
-    offsets=[]
-    for k,v in pd.items():
-        try: offsets.append(date.fromisoformat(v).toordinal()-int(k))
-        except (ValueError,TypeError): pass
-    if not offsets or len(set(offsets))!=1:
-        return {"status":"unavailable","reason":"Cannot establish consistent scoring-period date mapping"}
-    anchor=offsets[0]
-    known=set()
-    for games in calendar.values():
-        known.update(g.get("scoring_period") for g in games)
-    last=max((x for x in known if isinstance(x,int)),default=0)
-    own=next(t for t in snapshot["teams"] if t["team_name"]==snapshot["team_name_target"])
-    def player(p):
-        # Hypothetical healthy roster, not a prediction of return.
-        return {**p,"injuryStatus":"ACTIVE","lineupSlot":"BE","upcoming_games":calendar.get(p.get("proTeam"),[])}
-    roster=[player(p) for p in own["roster"] if p.get("lineupSlot")!="IR" and p.get("playerId") in profiles]
+    # matchup_periods contains scoring WEEK identifiers, not daily IDs.
+    # Anchor the final round to ESPN's actual final daily scoring period.
+    final=snapshot.get("final_scoring_period")
+    end_value=pd.get(str(final)) or pd.get(final)
+    try: final_day=date.fromisoformat(end_value)
+    except (TypeError,ValueError):
+        return {"status":"unavailable","reason":"Final daily scoring-period date unavailable","matchup_periods":periods}
     rounds=[]
     for key,val in periods.items():
         try: i=int(key)
-        except (ValueError,TypeError): continue
-        if i<=count or not isinstance(val,list) or len(val)!=2: continue
-        a,b=val
-        if not isinstance(a,int) or not isinstance(b,int) or b<a or b-a>31: continue
-        start=date.fromordinal(anchor+a).isoformat(); end=date.fromordinal(anchor+b).isoformat()
-        # Do not silently assign zero games when future calendar absent.
-        row={"matchup_period":i,"start":start,"end":end}
-        if b>last:
-            row["status"]="schedule_not_available"
-        else:
-            days=[date.fromordinal(anchor+k).isoformat() for k in range(a,b+1)]
-            row["status"]="conditional_on_calendar_and_health"
-            row["roster_games"]=[{"name":p["name"],"games":sum(any(g.get("local_day")==d for g in p["upcoming_games"]) for d in days)} for p in roster]
+        except (TypeError,ValueError): continue
+        if i>count and isinstance(val,list) and val and all(isinstance(x,int) for x in val):
+            rounds.append((i,val))
+    rounds.sort()
+    if not rounds: return {"status":"unavailable","reason":"Playoff round mapping absent"}
+    result=[]; end=final_day
+    own=next(t for t in snapshot["teams"] if t["team_name"]==snapshot["team_name_target"])
+    roster=[{**p,"injuryStatus":"ACTIVE","lineupSlot":"BE","upcoming_games":calendar.get(p.get("proTeam"),[])}
+        for p in own["roster"] if p.get("lineupSlot")!="IR" and p.get("playerId") in profiles]
+    last=max((g.get("local_day","") for games in calendar.values() for g in games),default="")
+    for i,values in reversed(rounds):
+        start=end-timedelta(days=7*len(values)-1)
+        days=[(start+timedelta(days=n)).isoformat() for n in range((end-start).days+1)]
+        row={"matchup_period":i,"scoring_weeks":values,"start":start.isoformat(),"end":end.isoformat(),
+             "date_status":"inferred from ESPN final day and seven days per mapped playoff week"}
+        if last>=days[-1]:
+            row["status"]="conditional_calendar_health"
             row["usable_starts_if_healthy"]=sum(best(optimize(roster,d,profiles))["starts"] for d in days)
-        rounds.append(row)
-    return {"status":"available" if rounds else "unavailable","rounds":sorted(rounds,key=lambda x:x["matchup_period"]),
-            "playoff_teams":s.get("playoff_team_count"),"matchup_length_setting":s.get("playoff_matchup_period_length"),
-            "latest_known_scoring_period":last,
-            "assumptions":"Only calendar entries provided by ESPN; no future bracket opponents assumed. Healthy hypothetical active roster excluding current IR; actual rest/injury status and schedule coverage must be rechecked."}
+            row["roster_games"]=[{"name":p["name"],"games":sum(any(g.get("local_day")==d for g in p["upcoming_games"]) for d in days)} for p in roster]
+        else: row["status"]="schedule_not_available"
+        result.append(row);end=start-timedelta(days=1)
+    return {"status":"inferred_dates_verify_ESPN","rounds":list(reversed(result)),"playoff_teams":s.get("playoff_team_count"),
+            "matchup_length_setting":s.get("playoff_matchup_period_length"),"final_daily_scoring_period":final,
+            "final_day":final_day.isoformat(),"last_calendar_date":last,
+            "assumptions":"Verified round identifiers and final date; inferred windows require ESPN UI verification. Healthy roster excluding IR, no bracket opponents assumed."}
 
 def backtest(players, logs, profile, year):
     """Walk-forward validation on games with >=5 earlier observations.
     Disable ESPN prior to avoid leaking current aggregate stats into history.
     """
-    errors=[]; baseline=[]; signed=[]
+    from fantasy_analytics import norm
+    from analytics_extensions import build_profiles
+    from math import sqrt
+    errors=defaultdict(list)
     for p in players:
-        name=p.get("name","")
-        # Logs have normalized names, profile handles the name normalization;
-        # caller passes the logs matched by ID.
-        g=logs.get(p.get("playerId"),[])
+        g=sorted(logs.get(p.get("playerId"),[]),key=lambda x:x["date"],reverse=True)
         if len(g)<8: continue
-        for j in range(min(4,len(g)-5)):
-            past=g[j+1:]
-            from fantasy_analytics import norm
-            f=profile({"name":name},{norm(name):past},year)
-            if f["mean"] is None: continue
-            actual=g[j]["fp"]
-            errors.append(abs(f["mean"]-actual))
-            baseline.append(abs(statistics.mean(x["fp"] for x in past[:10])-actual))
-            signed.append(f["mean"]-actual)
-    if not errors: return {"status":"unavailable","reason":"No sufficient fresh matched NBA logs"}
-    return {"status":"walk_forward","samples":len(errors),
-            "model_mae":round(statistics.mean(errors),2),
-            "last_10_mean_mae":round(statistics.mean(baseline),2),
-            "model_bias":round(statistics.mean(signed),2),
-            "assumptions":"Played games only; excludes ESPN prior and DNPs; not a live production backtest or win-probability calibration."}
+        for j in range(len(g)-5):
+            target=g[j]
+            past=[x for x in g[j+1:] if x["date"]<target["date"]]
+            if len(past)<5: continue
+            fake={"name":p.get("name"),"playerId":p["playerId"]}
+            f=build_profiles([fake],{norm(fake["name"]):past},{"season":year},profile,norm)[fake["playerId"]]
+            forecasts={"model_no_ESPN_prior":f["mean"],"season_average":statistics.mean(x["fp"] for x in past),
+                       "recent_5_average":statistics.mean(x["fp"] for x in past[:5]),
+                       "recent_10_average":statistics.mean(x["fp"] for x in past[:10])}
+            for model,value in forecasts.items():
+                if value is not None: errors[model].append(value-target["fp"])
+    if not errors: return {"status":"unavailable","reason":"No sufficient matched NBA logs"}
+    metrics={model:{"samples":len(e),"mae":round(statistics.mean(map(abs,e)),2),
+             "rmse":round(sqrt(statistics.mean(x*x for x in e)),2),"bias":round(statistics.mean(e),2)} for model,e in errors.items()}
+    return {"status":"walk_forward","metrics":metrics,
+            "assumptions":"All eligible chronological played games; only earlier dates used. ESPN current-season prior omitted to avoid leakage. ESPN baseline evaluated only from archived pregame forecasts; no fabricated historical priors."}

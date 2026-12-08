@@ -13,3 +13,7 @@ prepared/
 __pycache__/
 *.pyc
 .venv/
+
+professorsack_analytics_latest.json
+nba_cache*.json
+forecast_history/

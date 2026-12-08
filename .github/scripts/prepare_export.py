@@ -47,20 +47,14 @@ def main():
     timestamp, snap, report, suffix = max(candidates, key=lambda x: x[0])
     OUTPUT.mkdir(exist_ok=True)
     shutil.copyfile(snap, OUTPUT / "professorsack_latest.json")
+    payload=json.loads((OUTPUT / "professorsack_latest.json").read_text(encoding="utf-8"))
+    payload["export_run_id"]=suffix
+    (OUTPUT / "professorsack_latest.json").write_text(json.dumps(payload,ensure_ascii=False,indent=2),encoding="utf-8")
     content = report.read_text(encoding="utf-8-sig", errors="replace")
     (OUTPUT / "professorsack_breakout_latest.txt").write_text(
         f"EXPORT_RUN_ID: {suffix}\nJSON_EXPORTED_AT: {timestamp.isoformat()}\n" + content,
         encoding="utf-8",
     )
-    # Analytics is optional: never block the known-working ESPN export.
-    prepared = OUTPUT / "professorsack_latest.json"
-    try:
-        subprocess.run([sys.executable, str(ROOT / "fantasy_analytics.py"),
-                        str(prepared), "--self-test"], check=True, timeout=150,
-                       env={k: v for k, v in __import__("os").environ.items()
-                            if k not in {"ESPN_S2", "ESPN_SWID", "RCLONE_CONFIG_TEXT", "RCLONE_CONFIG"}})
-    except (subprocess.SubprocessError, OSError) as exc:
-        print(f"Optional analytics unavailable: {type(exc).__name__}; publishing original ESPN export.")
     print(f"Prepared fresh matching export: {suffix}; no credentials printed.")
 
 
