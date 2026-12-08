@@ -3,7 +3,7 @@ name: Professorsack ESPN Cloud Export
 on:
   workflow_dispatch:
   push:
-    branches: [analytics-engine-v1]
+    branches: [analytics-engine-v1, analytics-reliability-v2]
   schedule:
     # Primary export: 5:17 AM Toronto time, year-round.
     - cron: '17 5 * * *'
@@ -29,13 +29,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: python -m compileall -q fantasy_analytics.py season_analytics.py forecast_history.py
+      - run: python -m pip install tzdata requests
+      - run: python -m compileall -q fantasy_analytics.py season_analytics.py forecast_history.py nba_enrichment.py analytics_extensions.py
       - run: python fantasy_analytics.py --self-test
       - run: python -m unittest -v test_fantasy_analytics.py test_season_history.py
       - run: python test_exporter_offline.py
 
   export:
-    if: github.event_name != 'push'
+    if: github.event_name != 'push' || github.ref == 'refs/heads/analytics-reliability-v2'
     runs-on: windows-latest
     timeout-minutes: 25
     env:
@@ -96,6 +97,35 @@ jobs:
           [System.IO.File]::WriteAllText($configPath, $env:RCLONE_CONFIG_TEXT)
           "RCLONE_CONFIG=$configPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
+      - name: Restore private NBA cache and archived forecasts
+        continue-on-error: true
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force 'prepared/history' | Out-Null
+          rclone copyto 'gdrive:Professorsack ESPN Exports/nba_cache/latest.json' 'prepared/nba_cache.json' --retries 1 --low-level-retries 1 --log-level ERROR
+          if ($LASTEXITCODE -ne 0) { Write-Output 'NBA cache not available; cold start.' }
+          rclone copy 'gdrive:Professorsack ESPN Exports/forecast_history' 'prepared/history' --retries 1 --low-level-retries 1 --log-level ERROR
+          if ($LASTEXITCODE -ne 0) { Write-Output 'Forecast archive not available; cold start.' }
+          exit 0
+
+      - name: Generate analytics (with ESPN-only fallback)
+        shell: pwsh
+        timeout-minutes: 6
+        run: |
+          Remove-Item Env:ESPN_S2 -ErrorAction SilentlyContinue
+          Remove-Item Env:ESPN_SWID -ErrorAction SilentlyContinue
+          python fantasy_analytics.py prepared/professorsack_latest.json --cache prepared/nba_cache.json --compact prepared/professorsack_analytics_latest.json
+          if ($LASTEXITCODE -ne 0) {
+            Write-Output 'NBA analytics failed; retrying with ESPN aggregates.'
+            python fantasy_analytics.py prepared/professorsack_latest.json --offline --compact prepared/professorsack_analytics_latest.json
+          }
+          if ($LASTEXITCODE -ne 0) {
+            Write-Output 'Analytics failed; publishing ESPN export with explicit failure status.'
+            python .github/scripts/analytics_failure.py
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'Could not label analytics failure' }
+
       - name: Evaluate and prepare forecast history
         continue-on-error: true
         shell: pwsh
@@ -103,21 +133,43 @@ jobs:
           $data = Get-Content 'prepared/professorsack_latest.json' -Raw | ConvertFrom-Json
           $date = [DateTimeOffset]::Parse($data.exported_at)
           $previous = $date.AddDays(-1).ToString('yyyy-MM-dd')
-          rclone copyto "gdrive:Professorsack ESPN Exports/forecast_history/$previous.json" 'prepared/previous_forecast.json' --log-level ERROR
-          if ($LASTEXITCODE -ne 0) { Write-Output 'Previous forecast unavailable; continuing.' }
-          python forecast_history.py --snapshot prepared/professorsack_latest.json --previous prepared/previous_forecast.json --output prepared/current_forecast.json
+          python forecast_history.py --snapshot prepared/professorsack_latest.json --previous "prepared/history/$previous.json" --archive-dir prepared/history --output prepared/current_forecast.json --compact prepared/professorsack_analytics_latest.json
           if ($LASTEXITCODE -ne 0) { throw 'Optional forecast history evaluation failed' }
 
+      - name: Verify real export and compact report
+        shell: pwsh
+        run: |
+          python .github/scripts/verify_analytics.py
+          if ($LASTEXITCODE -ne 0 -and '${{ github.ref }}' -ne 'refs/heads/main') { throw 'Branch live analytics validation failed' }
+          exit 0
+
       - name: Upload matched files to Google Drive
+        if: github.ref == 'refs/heads/main' && github.event_name != 'push'
         shell: pwsh
         run: |
           rclone copyto 'prepared/professorsack_breakout_latest.txt' 'gdrive:Professorsack ESPN Exports/professorsack_breakout_latest.txt' --log-level ERROR
           if ($LASTEXITCODE -ne 0) { throw 'Breakout report upload failed' }
           rclone copyto 'prepared/professorsack_latest.json' 'gdrive:Professorsack ESPN Exports/professorsack_latest.json' --log-level ERROR
           if ($LASTEXITCODE -ne 0) { throw 'JSON upload failed' }
+          if (Test-Path 'prepared/professorsack_analytics_latest.json') {
+            rclone copyto 'prepared/professorsack_analytics_latest.json' 'gdrive:Professorsack ESPN Exports/professorsack_analytics_latest.json' --log-level ERROR
+            if ($LASTEXITCODE -ne 0) { throw 'Compact analytics upload failed' }
+          }
           Write-Output 'SUCCESS: Export and report uploaded to Google Drive.'
 
+      - name: Persist private NBA cache
+        if: github.ref == 'refs/heads/main' && github.event_name != 'push'
+        continue-on-error: true
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          if (Test-Path 'prepared/nba_cache.json') {
+            rclone copyto 'prepared/nba_cache.json' 'gdrive:Professorsack ESPN Exports/nba_cache/latest.json' --retries 1 --log-level ERROR
+            if ($LASTEXITCODE -ne 0) { throw 'NBA cache archive failed' }
+          }
+
       - name: Archive first forecast of the day
+        if: github.ref == 'refs/heads/main' && github.event_name != 'push'
         continue-on-error: true
         shell: pwsh
         run: |

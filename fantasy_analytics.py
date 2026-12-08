@@ -146,7 +146,8 @@ def profile(p, logs, year):
                 "stocks_last5":round(statistics.mean(x["stocks_fp"] for x in g[:5]),2),
                 "source":source,"logs":g[:20]}
     # ESPN aggregate fallback: no claim of game-log coverage.
-    values = [(actual,min(0.5,gp/30)),(recent,0.25),(prior,0.5)]
+    recent_gp=num((stat("last_15").get("avg") or {}).get("GP"))
+    values = [(actual,min(0.5,gp/30)),(recent,0.25 if recent_gp>0 else 0),(prior,0.5 if prior>0 else 0)]
     values = [(v,w) for v,w in values if v>=0 and w>0]
     mean = sum(v*w for v,w in values)/sum(w for _,w in values) if values else None
     return {"mean":round(mean,2) if mean is not None else None,"sd":12.0,
@@ -304,7 +305,17 @@ def analyze(snapshot, logs, log_status):
     stamp=datetime.fromisoformat(snapshot["exported_at"])
     today=stamp.date()
     # Morning snapshot only; after tipoff current score may already include games.
-    include_today=stamp.hour<12
+    # Exclude today if any exported game has actually tipped off.
+    tips=[]
+    for t in snapshot["teams"]:
+        for p in t["roster"]:
+            for game in p.get("upcoming_games",[]):
+                if game.get("local_day")==today.isoformat() and game.get("date"):
+                    try:
+                        tip=datetime.fromisoformat(game["date"])
+                        if tip.tzinfo: tips.append(tip)
+                    except ValueError: pass
+    include_today=stamp.hour<12 and all(stamp<tip for tip in tips)
     start=today if include_today else today+timedelta(days=1)
     end=today+timedelta(days=6-today.weekday())
     week=days_between(start,end) if start<=end else []
@@ -324,7 +335,7 @@ def analyze(snapshot, logs, log_status):
     logs={k:v for k,v in logs.items() if len(name_ids[k])==1}
     from analytics_extensions import build_profiles
     profiles=build_profiles(all_players,logs,snapshot,profile,norm)
-    pool=[p for p in raw.values() if p.get("availability_status")=="FREEAGENT" and available(p) and profiles[p["playerId"]]["mean"] is not None]
+    pool=[p for p in raw.values() if p.get("availability_status")=="FREEAGENT" and available(p) and profiles[p["playerId"]]["mean"] is not None and profiles[p["playerId"]]["mean"]>0]
     schedule_days={g["local_day"] for p in list(raw.values())+[p for t in teams for p in t["roster"]] for g in p.get("upcoming_games",[]) if g.get("local_day")}
     last_schedule=max(schedule_days,default="")
     nextweek=[d for d in nextweek if d<=last_schedule]

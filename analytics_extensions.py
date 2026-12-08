@@ -31,6 +31,9 @@ def build_profiles(players,logs,snapshot,profile,norm):
                   "espn_status":p.get("injuryStatus"),"espn_recent_game_count":len(p.get("recent_games") or []),
                   "availability_status":p.get("availability_status"),"nba_log_count":len(g)})
         if g:
+            f["identity_match"]={"method":"unique normalized full name in both pools",
+                "nba_player_id":g[0].get("nba_player_id"),"latest_nba_team":g[0].get("nba_team"),
+                "espn_team":p.get("proTeam"),"team_mismatch":bool(g[0].get("nba_team") and p.get("proTeam") and g[0]["nba_team"]!=p["proTeam"])}
             f["logs"]=g
             short=g[:5]; long=g[5:] or g
             def usage(rows): return avg([x["usage_estimate"] for x in rows if valid(x.get("usage_estimate"))])
@@ -53,7 +56,11 @@ def build_profiles(players,logs,snapshot,profile,norm):
             f["role_trends"]["stocks_regression_flag"]=f["role_trends"]["stocks_fp_last5"]-f["role_trends"]["stocks_fp_prior"]>=4
             if f["mean"] is not None:
                 # A cautious shooting regression adjustment; minutes/rate already estimated by the base model.
-                f["mean"]=round(max(0,f["mean"]-(min(4,(recent_ts-long_ts)*20) if f["role_trends"]["shooting_regression_flag"] else 0)),2)
+                shooting_penalty=min(4,(recent_ts-long_ts)*20) if f["role_trends"]["shooting_regression_flag"] else 0
+                # Usage trend is a small, sample-shrunk adjustment, not a full independent prediction.
+                usage_change=max(-2,min(2,.2*(us-ul))) if us is not None and ul is not None and len(g)>=10 else 0
+                f["mean"]=round(max(0,f["mean"]-shooting_penalty+usage_change),2)
+                f["role_trends"]["forecast_adjustment_fp"]=round(usage_change-shooting_penalty,2)
         else:
             f["role_trends"]={"sample_games":0,"source":"ESPN aggregates only",
                "minutes_delta":recent["MIN"]-season["MIN"] if valid(recent.get("MIN")) and valid(season.get("MIN")) else None}
