@@ -1,0 +1,138 @@
+"""Additional decision output and robust ESPN/NBA profile enrichment."""
+import json
+import math
+import statistics
+from collections import Counter
+from datetime import datetime
+from pathlib import Path
+
+def avg(xs):
+    return statistics.mean(xs) if xs else None
+
+def valid(x):
+    return isinstance(x,(int,float)) and math.isfinite(x)
+
+def build_profiles(players,logs,snapshot,profile,norm):
+    result={}
+    year=snapshot["season"]
+    for p in players:
+        key=norm(p.get("name"))
+        g=list(logs.get(key,[]))
+        # Do not match ambiguous names or contradicted current team without a known trade.
+        f=profile(p,{key:g},year)
+        summary=p.get("stats_summary") or {}
+        def aggregate(suffix):
+            item=summary.get(f"{year}_{suffix}") or {}
+            return {"fp":item.get("applied_avg"),**(item.get("avg") or {})}
+        season=aggregate("total")
+        recent=aggregate("last_15")
+        f.update({"espn_season":season,"espn_last7":aggregate("last_7"),"espn_last15":recent,
+                  "espn_last30":aggregate("last_30"),"espn_projected":aggregate("projected"),
+                  "espn_status":p.get("injuryStatus"),"espn_recent_game_count":len(p.get("recent_games") or []),
+                  "availability_status":p.get("availability_status"),"nba_log_count":len(g)})
+        if g:
+            f["logs"]=g
+            short=g[:5]; long=g[5:] or g
+            def usage(rows): return avg([x["usage_estimate"] for x in rows if valid(x.get("usage_estimate"))])
+            def starts(rows): return avg([float(x["started"]) for x in rows if isinstance(x.get("started"),bool)])
+            def ts(rows):
+                stats=[x.get("stats",{}) for x in rows]
+                den=2*sum(x.get("FGA",0)+.44*x.get("FTA",0) for x in stats)
+                return sum(x.get("PTS",0) for x in stats)/den if den else None
+            mshort=avg([x["minutes"] for x in short]); mlong=avg([x["minutes"] for x in long])
+            us=usage(short); ul=usage(long); ss=starts(short); sl=starts(long)
+            recent_ts=ts(short); long_ts=ts(long)
+            f["role_trends"]={"minutes_last5":mshort,"minutes_prior":mlong,
+              "usage_last5_estimate":us,"usage_prior_estimate":ul,"start_rate_last5":ss,"start_rate_prior":sl,
+              "true_shooting_last5":recent_ts,"true_shooting_prior":long_ts,
+              "stocks_fp_last5":avg([x["stocks_fp"] for x in short]),
+              "stocks_fp_prior":avg([x["stocks_fp"] for x in long]),"sample_games":len(g)}
+            f["role_trends"]["minutes_delta"]=mshort-mlong
+            f["role_trends"]["usage_delta"]=us-ul if us is not None and ul is not None else None
+            f["role_trends"]["shooting_regression_flag"]=bool(recent_ts is not None and long_ts is not None and recent_ts-long_ts>.08)
+            f["role_trends"]["stocks_regression_flag"]=f["role_trends"]["stocks_fp_last5"]-f["role_trends"]["stocks_fp_prior"]>=4
+            if f["mean"] is not None:
+                # A cautious shooting regression adjustment; minutes/rate already estimated by the base model.
+                f["mean"]=round(max(0,f["mean"]-(min(4,(recent_ts-long_ts)*20) if f["role_trends"]["shooting_regression_flag"] else 0)),2)
+        else:
+            f["role_trends"]={"sample_games":0,"source":"ESPN aggregates only",
+               "minutes_delta":recent["MIN"]-season["MIN"] if valid(recent.get("MIN")) and valid(season.get("MIN")) else None}
+            # Retain usable ESPN actual logs for error scoring but do not label them independent NBA logs.
+            f["logs"]=[{"date":x["date"],"fp":x["fantasy_points"],"minutes":(x.get("stats") or {}).get("MIN"),
+                        "source":"ESPN"} for x in (p.get("recent_games") or []) if x.get("date") and valid(x.get("fantasy_points"))]
+        f["availability_assumption"]={"ACTIVE":1,"DTD":.65,"DAY_TO_DAY":.65,"QUESTIONABLE":.5,"PROBABLE":.9}.get(p.get("injuryStatus"),0)
+        result[p["playerId"]]=f
+    return result
+
+def extend_result(s,a,teams,raw,profiles,week,nextweek,plans,assignment,best,simulate):
+    stamp=datetime.fromisoformat(s["exported_at"])
+    a["export_run_id"]=stamp.strftime("%Y%m%d_%H%M%S")
+    a["data_quality"]={**a["coverage"],"nba_data":a["nba_data"],"espn_scan":s.get("free_agent_scan_coverage"),
+       "injury_status_counts":dict(Counter(p.get("injuryStatus") for p in list(raw.values())+[p for t in teams for p in t["roster"]])),
+       "coverage_warning":"Dates covered by the last game do not establish a complete NBA calendar; verify flex games and missing schedules."}
+    a["optimized_lineups"]={}
+    for t in teams:
+        rows={}
+        for day in week+nextweek:
+            r=best(assignment(t["roster"],day,profiles))
+            scheduled=sum(p.get("lineupSlot")!="IR" and p.get("injuryStatus") in ("ACTIVE","DTD","DAY_TO_DAY","QUESTIONABLE","PROBABLE")
+                           and any(g.get("local_day")==day for g in p.get("upcoming_games",[])) for p in t["roster"])
+            rows[day]={**r,"eligible_scheduled":scheduled,"benched_or_unassigned":max(0,scheduled-r["starts"]),"empty_slots":10-r["starts"]}
+        a["optimized_lineups"][t["team_name"]]=rows
+    a["matchup_projections"]=a["matchup"]
+    a["player_projections"]={str(k):{x:y for x,y in v.items() if x!="logs"} for k,v in profiles.items()}
+    a["breakout_candidates"]=a["top_breakouts"]
+    a["waiver_candidates"]=[{"name":p["name"],"id":p["playerId"],"injury":p.get("injuryStatus"),
+        "profile":a["player_projections"][str(p["playerId"])],"earliest_claim":"unknown_verify_ESPN"} for p in sorted(raw.values(),
+        key=lambda p:profiles[p["playerId"]]["mean"] if profiles[p["playerId"]]["mean"] is not None else -1,reverse=True)
+        if p.get("availability_status")=="WAIVERS"]
+    a["multi_day_streaming_plans"]=plans
+    a["playoff_qualification"]=a.get("season_qualification",{"status":"unavailable"})
+    a["forecast_accuracy"]={"status":"awaiting_archive_evaluation"}
+    a.setdefault("walk_forward_backtest",{"status":"unavailable"})
+    a["model_assumptions"]={"availability":"Snapshot statuses; unknown, OUT and IR excluded. No future return assumed.",
+       "simulation":"Independent normal per-game outcomes, fixed lineups and status-based availability. Conditional only.",
+       "streaming":"One-slot bounded beam alternatives; actual future availability, locks and remaining adds need checking; no claims.",
+       "usage":"Estimated from team/player FGA, FTA, turnovers and minutes, not official tracking usage.",
+       "qualification":"Historical team strength, current simulation where available; tiebreak approximation explicitly labeled.",
+       "safety":"No transactions or credentials; protected core omitted from streaming drops."}
+    # Simulate each one-slot sequence and evaluate subsequent-week cost relative to holding.
+    own=next(t for t in teams if t["team_name"]==s["team_name_target"])
+    match=a["matchup"]
+    for plan in plans:
+        roster=list(own["roster"]); daily=[]
+        for day in week:
+            for move in plan["moves"]:
+                if move["day"]==day:
+                    roster=[p for p in roster if p["name"]!=move["drop"]]
+                    candidates=[p for p in raw.values() if p["name"]==move["add"]]
+                    if len(candidates)==1: roster.append(candidates[0])
+            daily.append(best(assignment(roster,day,profiles)))
+        plan["next_week_covered_net_points"]=round(sum(best(assignment(roster,d,profiles))["points"]-best(assignment(own["roster"],d,profiles))["points"] for d in nextweek),2)
+        plan["conditional_simulation"]=simulate(daily,match["opponent_days"],profiles,match["score"]) if match.get("score") and a["coverage"]["week_complete_by_last_date"] and week and week[0]==stamp.date().isoformat() else None
+        plan["waiver_exposure"]="Every dropped player may be claimed by another manager."
+    # Include next opponent, without guessing from standings.
+    own_id=own.get("team_id"); lookup={t.get("team_id"):t["team_name"] for t in teams}
+    next_period=(s.get("matchup_period_id") or 0)+1
+    for m in s.get("season_matchups",[]):
+        if m.get("period")!=next_period: continue
+        h=(m.get("home") or {}).get("team_id"); v=(m.get("away") or {}).get("team_id")
+        if own_id in (h,v):
+            other=v if h==own_id else h
+            a["next_matchup"]={"period":next_period,"opponent":lookup.get(other),"bye":other not in lookup}
+            break
+
+def write_compact(data,path):
+    a=data["analytics"]
+    omit={"player_profiles","player_projections"}
+    compact={k:v for k,v in a.items() if k not in omit}
+    compact["projection_count"]=len(a.get("player_projections",{}))
+    compact["exported_at"]=data["exported_at"]
+    compact["team_name_target"]=data["team_name_target"]
+    compact["scoring"]=data.get("scoring")
+    compact["league_settings"]=data.get("league_settings")
+    compact["standings"]=[{k:v for k,v in t.items() if k!="roster"} for t in data.get("teams",[])]
+    compact["recent_league_transactions"]=data.get("recent_league_transactions")
+    path=Path(path); temp=path.with_suffix(".tmp")
+    temp.write_text(json.dumps(compact,ensure_ascii=False,allow_nan=False,indent=2),encoding="utf-8")
+    temp.replace(path)

@@ -64,6 +64,32 @@ class AnalyticsTest(unittest.TestCase):
         result=profile(p,logs,2027)
         self.assertAlmostEqual(result["mean"],30)
         self.assertEqual(result["recent_games"],10)
+    def test_list_status_and_unknown(self):
+        from fantasy_analytics import normalize_status,available
+        self.assertEqual(normalize_status([]),"UNKNOWN")
+        self.assertEqual(normalize_status(["ACTIVE","OUT"]),"OUT")
+        self.assertFalse(available({"injuryStatus":[]}))
+        self.assertTrue(available({"injuryStatus":["ACTIVE"]}))
+        p=player(1,"Core",30,[DAY]); q=player(2,"Unknown",80,[DAY],owner="FREEAGENT")
+        q["injuryStatus"]=[]
+        s={"exported_at":"2026-11-25T05:17:30-05:00","season":2027,"team_name_target":"Professorsack",
+           "teams":[{"team_name":"Professorsack","roster":[p,p]}],"free_agents":[q]}
+        result=analyze(s,{},{"status":"offline"})
+        self.assertEqual(result["coverage"]["immediate_healthy_candidates"],0)
+        self.assertEqual(result["optimized_lineups"]["Professorsack"][DAY]["starts"],1)
+        self.assertEqual(result["export_run_id"],"20261125_051730")
+        self.assertEqual(q["injuryStatus"],[])
+    def test_cdn_minutes_and_scoring(self):
+        from nba_enrichment import parse_box,minutes,FIELDS
+        from fantasy_analytics import norm
+        self.assertAlmostEqual(minutes("PT30M30.00S"),30.5)
+        stats={v:1 for v in FIELDS.values()};stats["minutes"]="PT30M30.00S"
+        p={"personId":1,"name":"Example Player","starter":"1","statistics":stats}
+        rows=parse_box({"gameStatus":3,"gameId":"0022600001","homeTeam":{"players":[p]}},
+            {"PTS":1,"TO":-2,"STL":4,"BLK":4},norm,DAY)
+        self.assertEqual(rows[0][1]["fp"],7)
+        self.assertTrue(rows[0][1]["started"])
+        self.assertEqual(rows[0][1]["minutes"],30.5)
     def test_missing_scores(self):
         self.assertIsNone(simulate([],[],{},None))
 

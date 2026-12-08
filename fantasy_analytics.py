@@ -15,7 +15,7 @@ from pathlib import Path
 SLOTS = ("PG", "SG", "SF", "PF", "C", "G", "F", "UT", "UT", "UT")
 UNAVAILABLE = {"OUT", "SUSPENSION", "SUSPENDED", "INACTIVE", "DOUBTFUL"}
 ACTIVE = {"ACTIVE", "DAY_TO_DAY", "DTD", "QUESTIONABLE", "PROBABLE"}
-STAT_MAP = {"3PM": "FG3M"}
+STAT_MAP = {"3PM": "FG3M", "TO": "TOV"}
 def num(x, default=0.0):
     try:
         n = float(x)
@@ -28,12 +28,12 @@ def norm(s):
     return "".join(c.lower() for c in s if c.isalnum() and not unicodedata.combining(c))
 
 def fp(row, scoring):
-    return sum(num(row.get(STAT_MAP.get(k,k))) * num(v) for k,v in scoring.items())
+    return sum(num(row.get(STAT_MAP.get(k,k),row.get(k))) * num(v) for k,v in scoring.items())
 
 def days_between(start, end):
     return [(start+timedelta(days=i)).isoformat() for i in range((end-start).days+1)]
 
-def fetch_logs(snapshot):
+def fetch_bulk_logs(snapshot):
     """Try nba_api, then the same public NBA endpoint using requests. No private headers."""
     season = int(snapshot["season"])
     label = f"{season-1}-{str(season)[-2:]}"
@@ -44,7 +44,7 @@ def fetch_logs(snapshot):
     try:
         from nba_api.stats.endpoints import leaguegamelog
         response = leaguegamelog.LeagueGameLog(season=label, season_type_all_star="Regular Season",
-                                               player_or_team_abbreviation="P", timeout=20)
+                                               player_or_team_abbreviation="P", timeout=12)
         data = response.get_normalized_dict()["LeagueGameLog"]
         rows = data
         source = "nba_api LeagueGameLog"
@@ -58,7 +58,7 @@ def fetch_logs(snapshot):
                         "Season":label,"SeasonType":"Regular Season","Sorter":"DATE"},
                 headers={"User-Agent":"Mozilla/5.0","Referer":"https://www.nba.com/",
                          "Origin":"https://www.nba.com","Accept":"application/json"},
-                timeout=(8,20))
+                timeout=(5,12))
             response.raise_for_status()
             result = response.json()["resultSets"][0]
             rows = [dict(zip(result["headers"], r)) for r in result["rowSet"]]
@@ -69,28 +69,36 @@ def fetch_logs(snapshot):
         return {}, {"status":"unavailable","attempt_errors":attempts}
     groups = defaultdict(dict)
     latest = None
+    team_totals = defaultdict(lambda: [0.,0.])
+    for r in rows:
+        key=(str(r.get("GAME_ID")),str(r.get("TEAM_ID")))
+        team_totals[key][0]+=num(r.get("MIN"))
+        team_totals[key][1]+=num(r.get("FGA"))+.44*num(r.get("FTA"))+num(r.get("TOV",r.get("TO")))
     for r in rows:
         try:
             day = datetime.fromisoformat(str(r["GAME_DATE"])[:10]).date()
-            if day >= cutoff or day < cutoff-timedelta(days=150) or num(r.get("MIN"))<=0:
+            if day >= cutoff or num(r.get("MIN"))<=0:
                 continue
             key = norm(r["PLAYER_NAME"])
             pid = str(r["PLAYER_ID"])
             game = str(r["GAME_ID"])
         except (KeyError,ValueError,TypeError):
             continue
-        if not key or not all(STAT_MAP.get(k,k) in r and r[STAT_MAP.get(k,k)] is not None for k in snapshot["scoring"]):
+        if not key or not all(r.get(STAT_MAP.get(k,k),r.get(k)) is not None for k in snapshot["scoring"]):
             continue
         latest = max(latest or day, day)
         groups[key].setdefault(pid,{})[game] = {
             "date":day.isoformat(),"fp":round(fp(r,snapshot["scoring"]),2),
             "minutes":num(r["MIN"]),"stocks_fp":sum(num(r.get(k))*num(snapshot["scoring"].get(k)) for k in ("STL","BLK")),
-            "stats":{k:num(r.get(STAT_MAP.get(k,k))) for k in snapshot["scoring"]},
+            "stats":{k:num(r.get(STAT_MAP.get(k,k),r.get(k))) for k in snapshot["scoring"]},
+            "game_id":game,"source":"NBA bulk", "started":None,
+            "fg3a":r.get("FG3A"),
+            "usage_estimate":round(100*(num(r.get("FGA"))+.44*num(r.get("FTA"))+num(r.get("TOV",r.get("TO"))))*team_totals[(game,str(r.get("TEAM_ID")))][0]/(5*num(r["MIN"])*team_totals[(game,str(r.get("TEAM_ID")))][1]),2) if team_totals[(game,str(r.get("TEAM_ID")))][1]>0 else None,
             "nba_team":r.get("TEAM_ABBREVIATION"),"nba_player_id":pid}
     if latest is None or (cutoff-latest).days>4:
         return {}, {"status":"stale_or_empty","source":source,"latest_game":str(latest),"attempt_errors":attempts}
     # Exact normalized full name, unique NBA identity only; do not fuzzy-match.
-    logs = {name:sorted(next(iter(ids.values())).values(),key=lambda x:x["date"],reverse=True)[:30]
+    logs = {name:sorted(next(iter(ids.values())).values(),key=lambda x:x["date"],reverse=True)
             for name,ids in groups.items() if len(ids)==1}
     return logs, {"status":"ok","source":source,"latest_game":str(latest),"matched_name_pool":len(logs),
                   "ambiguous_names":sum(len(ids)>1 for ids in groups.values()),"attempt_errors":attempts}
@@ -148,8 +156,18 @@ def profile(p, logs, year):
 def scheduled(p, day):
     return any(g.get("local_day")==day for g in p.get("upcoming_games",[]))
 
+def normalize_status(value):
+    if isinstance(value, str):
+        return value.strip().upper() or "UNKNOWN"
+    if isinstance(value, (list, tuple)):
+        values={normalize_status(v) for v in value}
+        for status in ("OUT","SUSPENSION","SUSPENDED","INACTIVE","DOUBTFUL","QUESTIONABLE","DAY_TO_DAY","DTD","PROBABLE"):
+            if status in values: return status
+        if values=={"ACTIVE"}: return "ACTIVE"
+    return "UNKNOWN"
+
 def available(p):
-    return p.get("lineupSlot")!="IR" and p.get("injuryStatus") in ACTIVE
+    return p.get("lineupSlot")!="IR" and normalize_status(p.get("injuryStatus")) in ACTIVE
 
 def mask_slots(p):
     return [i for i,s in enumerate(SLOTS) if s in (p.get("eligibleSlots") or [])]
@@ -174,7 +192,7 @@ def assignment(players, day, profiles):
                 if mask&bit: continue
                 key=mask|bit
                 candidate=(score+value,line+[{"id":pid,"name":p["name"],"slot":SLOTS[i],"fp":value,
-                                               "status":p["injuryStatus"]}])
+                                               "status":normalize_status(p.get("injuryStatus"))}])
                 if key not in new or (candidate[0],len(candidate[1]))>(new[key][0],len(new[key][1])):
                     new[key]=candidate
         dp=new
@@ -207,7 +225,7 @@ def add_to_dp(cache,p,day,profiles):
         v,l=open_slots[i]
         if v+value>score+1e-7 or (abs(v+value-score)<1e-7 and len(l)+1>len(line)):
             score=v+value
-            line=l+[{"id":p["playerId"],"name":p["name"],"slot":SLOTS[i],"fp":value,"status":p["injuryStatus"]}]
+            line=l+[{"id":p["playerId"],"name":p["name"],"slot":SLOTS[i],"fp":value,"status":normalize_status(p.get("injuryStatus"))}]
     return {"points":round(score,2),"starts":len(line),"lineup":line}
 
 def simulate(ours,theirs,profiles,scores,seed=1740867329,n=3000):
@@ -291,17 +309,21 @@ def analyze(snapshot, logs, log_status):
     end=today+timedelta(days=6-today.weekday())
     week=days_between(start,end) if start<=end else []
     nextweek=days_between(end+timedelta(days=1),end+timedelta(days=7))
-    teams=snapshot["teams"]
+    # Normalize working copies only; preserve the raw ESPN export.
+    def clean(p):
+        return {**p,"injuryStatus":normalize_status(p.get("injuryStatus"))}
+    teams=[{**t,"roster":list({p["playerId"]:clean(p) for p in t["roster"] if p.get("playerId") is not None}.values())} for t in snapshot["teams"]]
     own=next(t for t in teams if t["team_name"]==snapshot["team_name_target"])
     roster=own["roster"]
     owned={p.get("playerId") for t in teams for p in t["roster"]}
-    raw={p["playerId"]:p for p in snapshot.get("free_agents",[]) if p.get("playerId") is not None and p["playerId"] not in owned}
+    raw={p["playerId"]:clean(p) for p in snapshot.get("free_agents",[]) if p.get("playerId") is not None and p["playerId"] not in owned}
     all_players=list(raw.values())+[p for t in teams for p in t["roster"]]
     name_ids=defaultdict(set)
     for p in all_players:
         name_ids[norm(p.get("name"))].add(p.get("playerId"))
     logs={k:v for k,v in logs.items() if len(name_ids[k])==1}
-    profiles={p["playerId"]:profile(p,logs,snapshot["season"]) for p in all_players}
+    from analytics_extensions import build_profiles
+    profiles=build_profiles(all_players,logs,snapshot,profile,norm)
     pool=[p for p in raw.values() if p.get("availability_status")=="FREEAGENT" and available(p) and profiles[p["playerId"]]["mean"] is not None]
     schedule_days={g["local_day"] for p in list(raw.values())+[p for t in teams for p in t["roster"]] for g in p.get("upcoming_games",[]) if g.get("local_day")}
     last_schedule=max(schedule_days,default="")
@@ -348,8 +370,9 @@ def analyze(snapshot, logs, log_status):
        key=lambda p:profiles[p["playerId"]]["last5"]-profiles[p["playerId"]]["long_mean"],reverse=True)
     # All free agents screened for each replaceable non-IR roster spot.
     moves=[]
-    drops=[p for p in roster if p.get("lineupSlot")!="IR" and profiles[p["playerId"]]["mean"] is not None and profiles[p["playerId"]]["mean"]<35]
-    for drop in drops:
+    protected={"tyresehaliburton","evanmobley","cameronboozer","cadecunningham","jamalmurray","jaylenbrown"}
+    drops=[p for p in roster if available(p) and norm(p.get("name")) not in protected and profiles[p["playerId"]]["mean"] is not None and profiles[p["playerId"]]["mean"]<35]
+    for drop in drops if assumed_budget>0 and include_today else []:
         rest=[p for p in roster if p["playerId"]!=drop["playerId"]]
         dps=[insertion_cache(assignment(rest,d,profiles)) for d in week+nextweek]
         nextbase=sum(best(assignment(roster,d,profiles))["points"] for d in nextweek)
@@ -367,9 +390,13 @@ def analyze(snapshot, logs, log_status):
     moves.sort(key=lambda m:m["net_points"],reverse=True)
     ros=sorted(moves,key=lambda m:(m["add_projected_fp"]-m["drop_projected_fp"],m["net_points"]),reverse=True)
     plan=None
-    if drops and schedule_complete and assumed_budget>0:
-        lowest=min(drops,key=lambda p:(p.get("injuryStatus") not in ACTIVE,profiles[p["playerId"]]["mean"]))
-        plan=beam_plan(roster,lowest,pool,profiles,week,assumed_budget)
+    plans=[]
+    if drops and schedule_complete and assumed_budget>0 and include_today:
+        for drop in sorted(drops,key=lambda p:profiles[p["playerId"]]["mean"])[:3]:
+            candidate=beam_plan(roster,drop,pool,profiles,week,assumed_budget)
+            if candidate: plans.append(candidate)
+        plans.sort(key=lambda x:x["incremental_points"],reverse=True)
+        plan=plans[0] if plans else None
     matchup_forecast=None
     if current_score and schedule_complete and include_today:
         matchup_forecast=simulate(baseline,oppdays,profiles,current_score)
@@ -378,7 +405,7 @@ def analyze(snapshot, logs, log_status):
             changed=[p for p in roster if p["playerId"]!=m["drop_id"]]+[raw[m["add_id"]]]
             changed_days=[best(assignment(changed,d,profiles)) for d in week]
             matchup_forecast["best_single_move_conditional_simulation"]=simulate(changed_days,oppdays,profiles,current_score)
-    result={"version":"1.1","exported_at":snapshot["exported_at"],"nba_data":log_status,
+    result={"version":"2.0","exported_at":snapshot["exported_at"],"nba_data":log_status,
             "coverage":{"deduplicated_unrostered":len(raw),"immediate_healthy_candidates":len(pool),
                         "nba_log_matched":sum(profiles[p]["recent_games"]>0 for p in profiles),
                         "profile_count":len(profiles),"last_schedule_day":last_schedule,
@@ -407,6 +434,8 @@ def analyze(snapshot, logs, log_status):
         result["walk_forward_backtest"]=backtest(all_players,{p["playerId"]:logs.get(norm(p.get("name")),[]) for p in all_players},profile,snapshot["season"])
     except Exception as exc:
         result["season_analytics_status"]={"status":"unavailable","error_type":type(exc).__name__}
+    from analytics_extensions import extend_result
+    extend_result(snapshot,result,teams,raw,profiles,week,nextweek,plans,assignment,best,simulate)
     return result
 
 def self_test():
@@ -427,18 +456,23 @@ def main():
     parser.add_argument("snapshot",nargs="?")
     parser.add_argument("--self-test",action="store_true")
     parser.add_argument("--offline",action="store_true")
+    parser.add_argument("--cache",type=Path)
+    parser.add_argument("--compact",type=Path)
     args=parser.parse_args()
     if args.self_test:
         self_test()
         if not args.snapshot: return
     path=Path(args.snapshot)
     data=json.loads(path.read_text(encoding="utf-8"))
-    logs,status=({},{"status":"offline"}) if args.offline else fetch_logs(data)
+    from nba_enrichment import collect
+    logs,status=({},{"status":"offline"}) if args.offline else collect(data,args.cache,fetch_bulk_logs,norm)
     data["analytics"]=analyze(data,logs,status)
     temp=path.with_suffix(".tmp")
     temp.write_text(json.dumps(data,ensure_ascii=False,allow_nan=False,indent=2),encoding="utf-8")
     temp.replace(path)
-    print("Analytics completed; NBA log status:",status["status"])
+    from analytics_extensions import write_compact
+    if args.compact: write_compact(data,args.compact)
+    print("Analytics completed; NBA log status:",status["status"],"; profiles:",data["analytics"]["coverage"]["profile_count"])
 
 if __name__=="__main__":
     main()
