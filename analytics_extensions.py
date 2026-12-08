@@ -29,12 +29,15 @@ def build_profiles(players,logs,snapshot,profile,norm):
         f.update({"espn_season":season,"espn_last7":aggregate("last_7"),"espn_last15":recent,
                   "espn_last30":aggregate("last_30"),"espn_projected":aggregate("projected"),
                   "espn_status":p.get("injuryStatus"),"espn_recent_game_count":len(p.get("recent_games") or []),
-                  "availability_status":p.get("availability_status"),"nba_log_count":len(g)})
+                  "availability_status":p.get("availability_status"),"external_game_log_count":len(g),
+                  "nba_log_count":sum(str(x.get("source","")).startswith("NBA") for x in g)})
         if g:
-            f["identity_match"]={"method":"unique normalized full name in both pools",
+            if f["nba_log_count"]<len(g): f["source"]="NBA and/or ESPN public played-game logs + ESPN prior"
+            f["identity_match"]={"method":"NBA unique normalized name; ESPN public ID plus exact name",
                 "nba_player_id":g[0].get("nba_player_id"),"latest_nba_team":g[0].get("nba_team"),
                 "espn_team":p.get("proTeam"),"team_mismatch":bool(g[0].get("nba_team") and p.get("proTeam") and g[0]["nba_team"]!=p["proTeam"])}
             f["logs"]=g
+            f["log_sources"]=dict(Counter(x.get("source","unknown") for x in g))
             short=g[:5]; long=g[5:] or g
             def usage(rows): return avg([x["usage_estimate"] for x in rows if valid(x.get("usage_estimate"))])
             def starts(rows): return avg([float(x["started"]) for x in rows if isinstance(x.get("started"),bool)])
@@ -106,7 +109,7 @@ def extend_result(s,a,teams,raw,profiles,week,nextweek,plans,assignment,best,sim
     fallback=[]
     for p in raw.values():
         f=profiles[p["playerId"]]; recent=f["espn_last7"]; season=f["espn_season"]
-        if f["nba_log_count"]>=5 or not valid(recent.get("GP")) or recent["GP"]<2: continue
+        if f["external_game_log_count"]>=5 or not valid(recent.get("GP")) or recent["GP"]<2: continue
         if not valid(recent.get("fp")) or not valid(season.get("fp")) or recent["fp"]<=season["fp"]: continue
         if p.get("injuryStatus") not in ("ACTIVE","DTD","DAY_TO_DAY","QUESTIONABLE","PROBABLE"): continue
         fallback.append({"id":p["playerId"],"name":p["name"],"status":p.get("availability_status"),
@@ -121,7 +124,9 @@ def extend_result(s,a,teams,raw,profiles,week,nextweek,plans,assignment,best,sim
        "unrostered":sum(profiles[pid]["nba_log_count"]>0 for pid in raw),
        "unrostered_played_this_season":sum((profiles[pid]["espn_season"].get("GP") or 0)>0 for pid in raw),
        "unrostered_played_with_logs":sum((profiles[pid]["espn_season"].get("GP") or 0)>0 and profiles[pid]["nba_log_count"]>0 for pid in raw),
-       "independent_game_rows":sum(f["nba_log_count"] for f in profiles.values())}
+       "independent_game_rows":sum(f["nba_log_count"] for f in profiles.values()),
+       "all_external_game_rows":sum(f["external_game_log_count"] for f in profiles.values()),
+       "all_external_matched_players":sum(f["external_game_log_count"]>0 for f in profiles.values())}
     a["data_quality"]["waiver_and_injury_watch_only"]=True
     a["waiver_candidates"]=[{"name":p["name"],"id":p["playerId"],"injury":p.get("injuryStatus"),
         "profile":a["player_projections"][str(p["playerId"])],"earliest_claim":"unknown_verify_ESPN"} for p in sorted(raw.values(),

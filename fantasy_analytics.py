@@ -418,7 +418,7 @@ def analyze(snapshot, logs, log_status):
             matchup_forecast["best_single_move_conditional_simulation"]=simulate(changed_days,oppdays,profiles,current_score)
     result={"version":"2.1","exported_at":snapshot["exported_at"],"nba_data":log_status,
             "coverage":{"deduplicated_unrostered":len(raw),"immediate_healthy_candidates":len(pool),
-                        "nba_log_matched":sum(profiles[p]["recent_games"]>0 for p in profiles),
+                        "nba_log_matched":sum(profiles[p]["nba_log_count"]>0 for p in profiles),
                         "profile_count":len(profiles),"last_schedule_day":last_schedule,
                         "week_complete_by_last_date":schedule_complete,"next_week_covered_days":nextweek},
             "matchup":{"opponent":opponent["team_name"] if opponent else None,"score":current_score,"score_source":score_source,

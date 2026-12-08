@@ -102,21 +102,48 @@ def collect(snapshot,cache,bulk_fetch,norm,limit=48):
             for gid,rows in ex.map(download,pending):
                 if rows: db["games"][gid]=rows
                 else: errors.append("CDN box score unavailable")
+    from public_stats import public_rows
+    archived_nba,public_espn,public_status=public_rows(snapshot,norm,db,get_json)
     groups=defaultdict(lambda:defaultdict(dict))
     def merge(name,x):
         if x.get("date","")>=cutoff or not x.get("game_id") or not x.get("nba_player_id"): return
         groups[name][str(x["nba_player_id"])][str(x["game_id"])]=x
+    for name,x in archived_nba: merge(name,x)
     for name,rows in db.get("bulk",{}).items():
         for x in rows: merge(name,x)
     for rows in db["games"].values():
         for name,x in rows: merge(name,x)
     logs={name:sorted(next(iter(ids.values())).values(),key=lambda x:x["date"],reverse=True) for name,ids in groups.items() if len(ids)==1}
+    # ESPN public IDs are in the same namespace as the fantasy export. Verify
+    # both ID and unique normalized name before joining. Do not invent NBA IDs.
+    players=[p for t in snapshot.get("teams",[]) for p in t.get("roster",[])]+snapshot.get("free_agents",[])
+    ids=defaultdict(set)
+    for p in players:
+        if p.get("playerId") is not None: ids[norm(p.get("name"))].add(str(p["playerId"]))
+    dates={n:{x["date"]:x for x in rows} for n,rows in logs.items()}
+    joined=0;disagreements=0
+    for name,x in public_espn:
+        if x.get("date","")>=cutoff or ids[name]!={str(x.get("espn_player_id"))}: continue
+        by_day=dates.setdefault(name,{})
+        current=by_day.get(x["date"])
+        if current:
+            if abs(current["fp"]-x["fp"])>.01:disagreements+=1
+            if current.get("started") is None and x.get("started") is not None:
+                current["started"]=x["started"];current["starter_source"]=x["source"]
+            if current.get("usage_estimate") is None:current["usage_estimate"]=x.get("usage_estimate")
+            current["espn_player_id"]=x.get("espn_player_id")
+        else:
+            by_day[x["date"]]=x;joined+=1
+    logs={n:sorted(rows.values(),key=lambda x:x["date"],reverse=True) for n,rows in dates.items()}
     latest=max((x["date"] for rows in logs.values() for x in rows),default=None)
     if cache:
         cache=Path(cache); cache.parent.mkdir(parents=True,exist_ok=True)
         tmp=cache.with_suffix(".tmp");tmp.write_text(json.dumps(db,allow_nan=False),encoding="utf-8");tmp.replace(cache)
-    return logs,{"status":"available_partial_verify_coverage" if logs else "unavailable","source":"NBA bulk and cached final CDN box scores",
+    return logs,{"status":"available_partial_verify_coverage" if logs else "unavailable","source":"NBA direct/bulk/CDN, SportsDataverse NBA archive and ESPN public box scores",
         "latest_game":latest,"matched_name_pool":len(logs),"ambiguous_names":sum(len(ids)>1 for ids in groups.values()),
         "cdn_expected_final_games":len(set(expected)) or None,"cdn_cached_games":len(db["games"]),
         "cdn_pending_games_attempted":len(pending),"errors":dict(__import__("collections").Counter(errors)),
+        "public_fallback":public_status,"espn_public_additional_game_rows":joined,"cross_provider_fp_disagreements":disagreements,
+        "nba_game_rows":sum(str(x.get("source","")).startswith("NBA") for rows in logs.values() for x in rows),
+        "public_game_rows":sum(len(rows) for rows in logs.values()),
         "note":"Only completed games before snapshot date; cache backfills up to 48 completed games per run. Unknown starter/usage remains null."}

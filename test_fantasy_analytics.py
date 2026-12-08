@@ -90,6 +90,23 @@ class AnalyticsTest(unittest.TestCase):
         self.assertEqual(rows[0][1]["fp"],7)
         self.assertTrue(rows[0][1]["started"])
         self.assertEqual(rows[0][1]["minutes"],30.5)
+    def test_public_csv_parser(self):
+        import csv,io
+        from public_stats import parse_csv,NBA_FIELDS,ESPN_FIELDS
+        from fantasy_analytics import norm
+        for provider,fields in (("nba",NBA_FIELDS),("espn",ESPN_FIELDS)):
+            r={v:1 for v in fields.values()}
+            r.update({"season":2027,"season_type":"regular-season" if provider=="nba" else 2,
+                      "game_id":"0022600001" if provider=="nba" else "12345",
+                      "game_date":"2026-11-24","team_abbreviation":"TOR",
+                      "player_name":"Example","athlete_display_name":"Example","player_id":"3","athlete_id":"4",
+                      "min":30,"minutes":30,"wl":"W","starter":"true","did_not_play":"false"})
+            f=io.StringIO();w=csv.DictWriter(f,fieldnames=list(r));w.writeheader();w.writerow(r)
+            rows=parse_csv(f.getvalue(),{"season":2027,"exported_at":"2026-11-25T05:17:30-05:00","scoring":{"PTS":1,"TO":-2,"STL":4,"BLK":4}},norm,provider)
+            self.assertEqual(rows[0][1]["fp"],7)
+            self.assertEqual(rows[0][1]["nba_player_id"],"3" if provider=="nba" else None)
+            self.assertEqual(rows[0][1]["espn_player_id"],"4" if provider=="espn" else None)
+            self.assertEqual(rows[0][1]["started"],None if provider=="nba" else True)
     def test_missing_scores(self):
         self.assertIsNone(simulate([],[],{},None))
 
