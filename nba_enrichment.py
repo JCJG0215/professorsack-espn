@@ -74,7 +74,10 @@ def collect(snapshot,cache,bulk_fetch,norm,limit=48):
     except Exception as exc: errors.append(type(exc).__name__)
     expected=[]
     try:
-        schedule=get_json("https://cdn.nba.com/static/json/staticData/scheduleLeagueV2_1.json")
+        try:
+            schedule=get_json("https://cdn.nba.com/static/json/staticData/scheduleLeagueV2_1.json")
+        except Exception:
+            schedule=get_json("https://cdn.nba.com/static/json/staticData/scheduleLeagueV2.json")
         for d in schedule["leagueSchedule"]["gameDates"]:
             for game in d.get("games",[]):
                 gid=str(game.get("gameId",""))

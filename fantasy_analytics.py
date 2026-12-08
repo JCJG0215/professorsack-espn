@@ -416,7 +416,7 @@ def analyze(snapshot, logs, log_status):
             changed=[p for p in roster if p["playerId"]!=m["drop_id"]]+[raw[m["add_id"]]]
             changed_days=[best(assignment(changed,d,profiles)) for d in week]
             matchup_forecast["best_single_move_conditional_simulation"]=simulate(changed_days,oppdays,profiles,current_score)
-    result={"version":"2.0","exported_at":snapshot["exported_at"],"nba_data":log_status,
+    result={"version":"2.1","exported_at":snapshot["exported_at"],"nba_data":log_status,
             "coverage":{"deduplicated_unrostered":len(raw),"immediate_healthy_candidates":len(pool),
                         "nba_log_matched":sum(profiles[p]["recent_games"]>0 for p in profiles),
                         "profile_count":len(profiles),"last_schedule_day":last_schedule,

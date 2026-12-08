@@ -33,7 +33,12 @@ def digest(data):
                             "source":prof.get("source"),"status":normalize_status(p.get("injuryStatus")),
                             "season_average":p.get("avg_points"),"espn_projection":p.get("projected_avg_points"),
                             "recent_average":(prof.get("espn_last15") or {}).get("fp")})
-    return {"exported_at":data["exported_at"],"date":day,"model":a.get("version"),
+    actuals=[{"id":pid,"date":g["date"],"fp":g["fp"],"source":g.get("source","NBA")}
+             for pid,prof in profiles.items() for g in prof.get("logs",[]) if g.get("date") and g["date"]<day]
+    # Archive only the most recent observed day(s) to keep daily files bounded.
+    cutoff=(stamp.date()-timedelta(days=3)).isoformat()
+    actuals=[g for g in actuals if g["date"]>=cutoff]
+    return {"exported_at":data["exported_at"],"date":day,"model":a.get("version"),"actuals":actuals,
             "pregame_assumption":stamp.hour<12,"predictions":players,
             "matchup_period_id":data.get("matchup_period_id"),
             "team_name_target":data.get("team_name_target"),
@@ -72,6 +77,15 @@ def history_metrics(data,archives):
     a=data["analytics"]; profiles=a.get("player_profiles",{})
     errors=defaultdict(list); seen=set(); misses=0; brier=[]; periods=set()
     stamp=datetime.fromisoformat(data["exported_at"])
+    # Persist outcomes observed on past runs even if a provider later loses coverage.
+    actuals={}
+    for archived in archives:
+        for g in archived.get("actuals",[]):
+            if g.get("date","")<stamp.date().isoformat() and isinstance(g.get("fp"),(int,float)):
+                actuals[(str(g.get("id")),g["date"])]=g
+    for pid,prof in profiles.items():
+        for g in prof.get("logs",[]):
+            if g.get("date") and g["date"]<stamp.date().isoformat(): actuals[(str(pid),g["date"])]=g
     own=next((t.get("team_id") for t in data.get("teams",[]) if t.get("team_name")==data.get("team_name_target")),None)
     for prior in sorted(archives,key=lambda x:x.get("exported_at","")):
         if not prior.get("pregame_assumption"): continue
@@ -84,11 +98,11 @@ def history_metrics(data,archives):
             key=(str(p.get("id")),day)
             if key in seen: continue
             seen.add(key)
-            games=[g for g in profiles.get(key[0],{}).get("logs",[]) if g.get("date")==day]
-            if len(games)!=1: misses+=1; continue
+            actual=actuals.get(key)
+            if actual is None: misses+=1; continue
             for field in ("predicted_fp","season_average","recent_average","espn_projection"):
                 x=p.get(field)
-                if isinstance(x,(int,float)) and math.isfinite(x): errors[field].append(x-games[0]["fp"])
+                if isinstance(x,(int,float)) and math.isfinite(x): errors[field].append(x-actual["fp"])
         period=prior.get("matchup_period_id")
         prob=((prior.get("matchup") or {}).get("conditional_simulation") or {}).get("conditional_win_fraction")
         if period not in periods and isinstance(period,int) and period<(data.get("matchup_period_id") or 0) and isinstance(prob,(int,float)) and 0<=prob<=1:

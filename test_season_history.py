@@ -19,6 +19,19 @@ class SeasonTests(unittest.TestCase):
         self.assertEqual(r["qualification_fraction"],1)
         s["season_matchups"].pop()
         self.assertEqual(qualification(s,{})["status"],"unavailable")
+    def test_archive_metrics_and_no_future_leakage(self):
+        from forecast_history import history_metrics
+        data={"exported_at":"2026-11-25T05:17:30-05:00","analytics":{"player_profiles":{}}}
+        prior={"exported_at":"2026-11-23T05:17:30-05:00","date":"2026-11-23","pregame_assumption":True,
+          "predictions":[{"id":"1","predicted_fp":30,"espn_projection":28}]}
+        actual={"exported_at":"2026-11-24T05:17:30-05:00","date":"2026-11-24","pregame_assumption":True,
+          "actuals":[{"id":"1","date":"2026-11-23","fp":32}]}
+        future={"exported_at":"2026-11-26T05:17:30-05:00","date":"2026-11-26","pregame_assumption":True,
+          "predictions":[{"id":"1","predicted_fp":1000}]}
+        r=history_metrics(data,[prior,actual,future])
+        self.assertEqual(r["metrics"]["predicted_fp"]["mae"],2)
+        self.assertEqual(r["metrics"]["espn_projection"]["rmse"],4)
+        self.assertEqual(r["metrics"]["predicted_fp"]["samples"],1)
     def test_history(self):
         data={"exported_at":"2026-11-25T05:17:30-05:00","teams":[],
               "analytics":{"player_profiles":{"1":{"logs":[{"date":"2026-11-24","fp":32}]}},

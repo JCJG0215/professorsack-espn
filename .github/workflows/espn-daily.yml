@@ -143,6 +143,17 @@ jobs:
           if ($LASTEXITCODE -ne 0 -and '${{ github.ref }}' -ne 'refs/heads/main') { throw 'Branch live analytics validation failed' }
           exit 0
 
+      - name: Upload verified branch test output to isolated Drive folder
+        if: github.ref == 'refs/heads/analytics-reliability-v2' && success()
+        shell: pwsh
+        run: |
+          rclone copyto 'prepared/professorsack_analytics_latest.json' 'gdrive:Professorsack ESPN Exports/analytics_validation/professorsack_analytics_latest.json' --log-level ERROR
+          if ($LASTEXITCODE -ne 0) { throw 'Test analytics upload failed' }
+          rclone copyto 'prepared/professorsack_latest.json' 'gdrive:Professorsack ESPN Exports/analytics_validation/professorsack_latest.json' --log-level ERROR
+          if ($LASTEXITCODE -ne 0) { throw 'Test snapshot upload failed' }
+          rclone copyto 'prepared/professorsack_breakout_latest.txt' 'gdrive:Professorsack ESPN Exports/analytics_validation/professorsack_breakout_latest.txt' --log-level ERROR
+          if ($LASTEXITCODE -ne 0) { throw 'Test breakout upload failed' }
+
       - name: Upload matched files to Google Drive
         if: github.ref == 'refs/heads/main' && github.event_name != 'push'
         shell: pwsh
